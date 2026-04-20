@@ -17,6 +17,38 @@ def idct2(a):
     return idct(idct(a.T, norm='ortho').T, norm='ortho')
 
 
+# --- Зигзаг-сканування ---
+def zigzag_scan(block):
+    """
+    Виконує зигзаг-сканування 2D блоку для правильного формування 
+    1D масиву спектральних компонентів (групування низьких частот на початку).
+    """
+    rows, cols = block.shape
+    solution = [[] for _ in range(rows + cols - 1)]
+    for i in range(rows):
+        for j in range(cols):
+            sum_idx = i + j
+            if sum_idx % 2 == 0:
+                solution[sum_idx].insert(0, block[i][j])
+            else:
+                solution[sum_idx].append(block[i][j])
+    return np.concatenate(solution)
+
+
+# --- Формування фінального масиву компонентів ---
+def get_spectral_components(quantized_coeffs, block_size):
+    """Формує єдиний 1D масив спектральних компонентів з усіх блоків зображення"""
+    h, w = quantized_coeffs.shape
+    spectral_array = []
+    
+    for i in range(0, h, block_size):
+        for j in range(0, w, block_size):
+            block = quantized_coeffs[i:i + block_size, j:j + block_size]
+            spectral_array.extend(zigzag_scan(block))
+            
+    return np.array(spectral_array, dtype=np.int32)
+
+
 # --- Алгоритм Хаффмана ---
 def huffman_encode(data):
     """Будує дерево Хаффмана та обчислює загальну кількість бітів."""
@@ -59,15 +91,16 @@ def process_dct(img, block_size):
 
 
 def process_quantization(dct_coeffs, block_size, quality_factor):
-    """Застосовує квантування до вже обчислених коефіцієнтів ДКП"""
+    """Застосовує квантування та перетворює спектральні компоненти у цілочисельні значення"""
     h, w = dct_coeffs.shape
-    quantized_coeffs = np.zeros_like(dct_coeffs, dtype=float)
+    quantized_coeffs = np.zeros_like(dct_coeffs, dtype=np.int32) 
+    
     step = max(1, 100 - quality_factor)
 
     for i in range(0, h, block_size):
         for j in range(0, w, block_size):
             block = dct_coeffs[i:i + block_size, j:j + block_size]
-            quantized_coeffs[i:i + block_size, j:j + block_size] = np.round(block / step)
+            quantized_coeffs[i:i + block_size, j:j + block_size] = np.round(block / step).astype(np.int32)
 
     return quantized_coeffs
 
@@ -95,8 +128,8 @@ def main():
     img = cv2.imread(img_path, cv2.IMREAD_GRAYSCALE)
 
     if img is None:
-        print(f"Помилка: не вдалося знайти зображення '{img_path}'.")
-        return
+        print(f"Помилка: не вдалося знайти '{img_path}'. Використовуємо тестове зображення.")
+        img = np.random.randint(0, 256, (256, 256), dtype=np.uint8)
 
     h, w = img.shape
     img = img[:h - h % 32, :w - w % 32]
@@ -121,7 +154,10 @@ def main():
 
         for qf in quality_factors:
             quantized_coeffs = process_quantization(dct_coeffs, bs, qf)
-            bits_dct, data_dct, dict_dct, counts_dct = huffman_encode(quantized_coeffs)
+            
+            spectral_array = get_spectral_components(quantized_coeffs, bs)
+            
+            bits_dct, data_dct, dict_dct, counts_dct = huffman_encode(spectral_array)
 
             print(f"  -> Якість {qf}: {bits_dct} біт ({(bits_dct / img.size):.2f} bpp)")
 
@@ -134,15 +170,13 @@ def main():
     print("\nГенерація графіків...")
 
     # =======================================================
-    # ГРУПА 1: Розподіл значень (Еволюція даних: Оригінал -> ДКП -> Q10 -> Q50)
+    # ГРУПА 1: Розподіл значень
     # =======================================================
-    # Збільшуємо ширину вікна, оскільки тепер у нас 4 стовпці
     fig1 = plt.figure(figsize=(22, 12))
     fig1.canvas.manager.set_window_title('Етап 1: Розподіл значень (Порівняння блоків)')
 
-    # Будуємо сітку 3x4: Рядки - розміри блоків, Стовпці - етапи
     for i, bs in enumerate(block_sizes):
-        row_offset = i * 4  # Зміщення тепер на 4 елементи в ряду
+        row_offset = i * 4 
 
         # 1. До ДКП
         plt.subplot(3, 4, row_offset + 1)
@@ -160,13 +194,12 @@ def main():
         plt.xlabel(f"Коефіцієнти {bs}x{bs}")
         plt.yscale('log')
 
-        # 3. Після ДКП і квантування (Якість 10 - Новий стовпець)
+        # 3. Після ДКП і квантування (Якість 10)
         plt.subplot(3, 4, row_offset + 3)
         quantized_data_q10 = results[f'{bs}x{bs}_Q10']['data']
         filtered_quant_q10 = quantized_data_q10[(quantized_data_q10 > -50) & (quantized_data_q10 < 50)]
-        # Використовуємо фіолетовий колір для відмінності
         plt.hist(filtered_quant_q10, bins=50, color='purple', alpha=0.7)
-        if i == 0: plt.title("3. Після ДКП і Квант. (Якість 10)")
+        if i == 0: plt.title("3. Спектр. комп. (Якість 10)")
         plt.xlabel(f"Квант. {bs}x{bs} (Q10)")
         plt.yscale('log')
 
@@ -175,7 +208,7 @@ def main():
         quantized_data_q50 = results[f'{bs}x{bs}_Q50']['data']
         filtered_quant_q50 = quantized_data_q50[(quantized_data_q50 > -50) & (quantized_data_q50 < 50)]
         plt.hist(filtered_quant_q50, bins=50, color='blue', alpha=0.7)
-        if i == 0: plt.title("4. Після ДКП і Квант. (Якість 50)")
+        if i == 0: plt.title("4. Спектр. комп. (Якість 50)")
         plt.xlabel(f"Квант. {bs}x{bs} (Q50)")
         plt.yscale('log')
 
